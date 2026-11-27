@@ -3,8 +3,10 @@
 export async function Scrape() {
     
 
+if (!process.env.BROWSERLESS_TOKEN) throw new Error("Set BROWSERLESS_TOKEN in .env to fetch events.");
+
 const response = await fetch(
-  'https://production-sfo.browserless.io/scrape?token=2VYHYeiqX6wyIoF50e15da5742708e18c9da66afb4d231721',
+  'https://production-sfo.browserless.io/scrape?token=' + encodeURIComponent(process.env.BROWSERLESS_TOKEN),
   {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

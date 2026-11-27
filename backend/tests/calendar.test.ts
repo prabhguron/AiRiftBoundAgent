@@ -104,6 +104,27 @@ test("OAuth rejects a sign-in that unticks a calendar permission", async () => {
   assert.equal(await calendar.isConnected(), false);
 });
 
+test("Calendar approval reports a missing write scope and logs the failed operation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "rb-cal-"));
+  const tokenFile = join(dir, "token.json");
+  await writeFile(tokenFile, JSON.stringify({
+    accessToken: "test-token", refreshToken: "test-refresh", expiresAt: Date.now() + 3600000,
+  }));
+  const warning = t.mock.method(console, "warn", () => {});
+  const calendar = createGoogleCalendar({
+    redirectUri: "x", tokenFile,
+    fetcher: async () => Response.json({
+      error: { details: [{ reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }] },
+    }, { status: 403 }),
+  });
+
+  await assert.rejects(calendar.addEvent(evening, 3), /couldn't add the event.*grant both calendar permissions/);
+  assert.deepEqual(warning.mock.calls[0]?.arguments, [
+    "Google Calendar API error",
+    { operation: "add the event", status: 403, reasons: ["ACCESS_TOKEN_SCOPE_INSUFFICIENT"] },
+  ]);
+});
+
 test("API skips clashing events and only adds free approved events to the calendar", async () => {
   let busy: Busy[] = [{ start: at("2030-01-11T18:00:00Z"), end: at("2030-01-11T19:00:00Z") }];
   const added: string[] = [];

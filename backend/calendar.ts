@@ -34,6 +34,13 @@ const tokenSchema = z.object({
   access_token: z.string(), refresh_token: z.string().optional(),
   expires_in: z.number(), scope: z.string().optional(),
 });
+const googleErrorSchema = z.object({
+  error: z.object({
+    status: z.string().optional(),
+    errors: z.array(z.object({ reason: z.string().optional() })).optional(),
+    details: z.array(z.object({ reason: z.string().optional() })).optional(),
+  }),
+});
 interface Saved { accessToken: string; refreshToken: string; expiresAt: number }
 
 // Event length is not published on listings, so assume a fixed block (default 3 hours).
@@ -110,7 +117,7 @@ export function createGoogleCalendar(options: {
     await save({ ...current, accessToken: fresh.access_token, expiresAt: Date.now() + fresh.expires_in * 1000 });
     return fresh.access_token;
   }
-  async function api(path: string, init: RequestInit = {}) {
+  async function api(operation: string, path: string, init: RequestInit = {}) {
     const response = await fetcher(API + path, {
       ...init, signal: AbortSignal.timeout(10000),
       headers: { Authorization: "Bearer " + await accessToken(), "Content-Type": "application/json" },
@@ -119,7 +126,28 @@ export function createGoogleCalendar(options: {
       await save(null);
       throw new ServiceError(401, "Google Calendar access expired or was revoked. Connect it again.");
     }
-    if (!response.ok) throw new ServiceError(response.status === 429 ? 429 : 502, "Google Calendar request failed. Please try again.");
+    if (!response.ok) {
+      const result = googleErrorSchema.safeParse(await response.json().catch(() => null));
+      const error = result.success ? result.data.error : undefined;
+      const reasons = [
+        ...(error?.errors ?? []).map(item => item.reason),
+        ...(error?.details ?? []).map(item => item.reason),
+        error?.status,
+      ].filter((reason): reason is string => typeof reason === "string" && /^[a-zA-Z][a-zA-Z0-9_]{0,79}$/.test(reason));
+      console.warn("Google Calendar API error", { operation, status: response.status, reasons });
+
+      const failure = `Google Calendar couldn't ${operation}.`;
+      if (response.status === 429 || reasons.some(reason => ["rateLimitExceeded", "userRateLimitExceeded"].includes(reason))) {
+        throw new ServiceError(429, `${failure} Google is limiting requests. Wait a moment and try again.`);
+      }
+      if (reasons.includes("insufficientPermissions") || reasons.includes("ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
+        throw new ServiceError(403, `${failure} Reconnect Google Calendar and grant both calendar permissions.`);
+      }
+      if (reasons.includes("accessNotConfigured") || reasons.includes("SERVICE_DISABLED")) {
+        throw new ServiceError(503, `${failure} Enable the Google Calendar API in the Google Cloud project used by RiftBound.`);
+      }
+      throw new ServiceError(502, `${failure} Google returned HTTP ${response.status}.`);
+    }
     return response.json();
   }
 
@@ -163,7 +191,7 @@ export function createGoogleCalendar(options: {
       const result = z.object({ calendars: z.record(z.string(), z.object({
         busy: z.array(z.object({ start: z.string(), end: z.string() })).default([]),
         errors: z.array(z.unknown()).optional(),
-      })) }).safeParse(await api("/freeBusy", { method: "POST", body: JSON.stringify({
+      })) }).safeParse(await api("check availability", "/freeBusy", { method: "POST", body: JSON.stringify({
         timeMin: from.toISOString(), timeMax: to.toISOString(), items: [{ id: "primary" }],
       }) }));
       const primary = result.success ? Object.values(result.data.calendars)[0] : undefined;
@@ -172,13 +200,13 @@ export function createGoogleCalendar(options: {
     },
     async findEvent(eventId) {
       const query = new URLSearchParams({ privateExtendedProperty: "riftboundEventId=" + eventId, maxResults: "1" });
-      const result = await api("/calendars/primary/events?" + query) as { items?: unknown[] };
+      const result = await api("check for an existing event", "/calendars/primary/events?" + query) as { items?: unknown[] };
       return (result.items?.length ?? 0) > 0;
     },
     async addEvent(event, hours) {
       const window = eventWindow(event, hours);
       if (!window) throw new ServiceError(409, "This event has no known start time, so it can't be added to your calendar.");
-      await api("/calendars/primary/events", { method: "POST", body: JSON.stringify({
+      await api("add the event", "/calendars/primary/events", { method: "POST", body: JSON.stringify({
         summary: "Riftbound: " + event.title,
         location: event.address || [event.store, event.location].filter(Boolean).join(", "),
         description: [
