@@ -23,3 +23,19 @@ footer a { color: #526071; }
 .calendar [hidden] { display: none; }
 a.button { display: inline-block; padding: 10px 18px; border-radius: 5px; background: #2453a3; color: white; text-decoration: none; }
 button.secondary { background: #e8effa; color: #2453a3; }
+
+.for-you { background: #f0f4f2; }
+.for-you main { max-width: 930px; }
+.for-you nav a { color: #185a50; text-underline-offset: 4px; }
+.for-you h1 { font-size: clamp(2rem, 5vw, 3.25rem); letter-spacing: -.04em; }
+.preferences-panel { margin: .5rem 0 1rem; padding: 1rem; border: 1px solid #a9c5bd; border-radius: 14px; background: #fff; }
+.preferences-panel legend { font-weight: 700; padding: 0 .4rem; }
+.preferences-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: .85rem; }
+.preferences-grid label { background: #edf5f1; padding: .8rem .9rem; border-radius: 9px; margin: 0; font-weight: 650; }
+.preferences-grid output { float: right; color: #185a50; font-variant-numeric: tabular-nums; }
+.preferences-grid input { padding: 0; margin: .45rem 0 0; accent-color: #185a50; }
+.event-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin: .7rem 0; }
+.event-feedback label { display: inline-flex; align-items: center; gap: .4rem; margin: 0; }
+.event-feedback input { width: 1rem; height: 1rem; margin: 0; padding: 0; }
+.event-feedback button { background: #eaf1f4; color: #1c394f; }
+.event-feedback button[aria-pressed="true"] { background: #185a50; color: #fff; }

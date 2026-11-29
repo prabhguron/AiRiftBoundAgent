@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { calendarFromEnv, checkRange, eventHours, eventWindow, markConflicts, type CalendarService } from "./calendar.js";
 import { searchSchema, scrapeEvents, ServiceError, type Event } from "./events.js";
 import { recommend, type Card } from "./recommend.js";
+import { filterCandidates } from "./event-filters.js";
+import { openRiftboundEvent } from "./riftbound.js";
 
 interface Dependencies {
   cities?: typeof searchCities;
@@ -17,8 +19,9 @@ interface Dependencies {
 // Create the API with replaceable services so tests never require real API keys.
 export function createApp(deps: Dependencies = { scrape: scrapeEvents, recommend, log: console.log, calendar: calendarFromEnv() }) {
   const app = express();
-  const batches = new Map<string, { expires: number; cards: Card[]; approved: Set<string> }>();
+  const batches = new Map<string, { expires: number; cards: Card[]; approved: Set<string>; registered: Set<string> }>();
   const approving = new Set<string>();
+  const booking = new Set<string>();
   const calendar = deps.calendar;
   let activeSearches = 0;
   app.disable("x-powered-by");
@@ -88,19 +91,24 @@ export function createApp(deps: Dependencies = { scrape: scrapeEvents, recommend
     try {
       const scraped = await deps.scrape(input.data);
       const { events, note } = await applyCalendar(scraped);
-      const cards = await deps.recommend(input.data, events);
+      const cards = input.data.forYou
+        ? filterCandidates(input.data, events).map(event => ({ ...event, reason: "" }))
+        : await deps.recommend(input.data, events);
       for (const [id, batch] of batches) if (batch.expires <= Date.now()) batches.delete(id);
       if (batches.size >= 500) batches.delete(batches.keys().next().value!);
       const requestId = randomUUID();
-      batches.set(requestId, { expires: Date.now() + 30 * 60 * 1000, cards, approved: new Set() });
+      batches.set(requestId, { expires: Date.now() + 30 * 60 * 1000, cards, approved: new Set(), registered: new Set() });
       const message = (cards.length ? cards.length + (cards.length === 1 ? " event found." : " events found.")
         : "No matching events. Try another city or different preferences.") + note;
       res.json({ requestId, cards, message });
     } finally { activeSearches--; }
   });
 
-  app.post("/api/approvals", async (req, res) => {
-    const { requestId, eventId } = req.body ?? {};
+  function selectedEvent(body: unknown) {
+    const { requestId, eventId } = (body ?? {}) as {
+      requestId?: unknown;
+      eventId?: unknown;
+    };
     if (typeof requestId !== "string" || typeof eventId !== "string") throw new ServiceError(400, "Provide requestId and eventId.");
     const batch = batches.get(requestId);
     if (!batch || batch.expires <= Date.now()) {
@@ -109,6 +117,38 @@ export function createApp(deps: Dependencies = { scrape: scrapeEvents, recommend
     }
     const card = batch.cards.find(c => c.id === eventId);
     if (!card) throw new ServiceError(404, "Event was not in these recommendations.");
+    return { card, batch, eventId };
+  }
+
+  app.post("/api/riftbound/open", async (req, res) => {
+    const { card } = selectedEvent(req.body);
+    await openRiftboundEvent(card.url);
+    res.json({ message: "Opened Riftbound. Confirm registration in the event window." });
+  });
+
+  app.post("/api/riftbound/book", async (req, res) => {
+    const { card, batch } = selectedEvent(req.body);
+    if (req.body.confirmed !== true || card.price === null ||
+        !/\b1v1\b/i.test(card.type)) {
+      throw new ServiceError(409, "Use Open registration for this event.");
+    }
+    if (batch.registered.has(card.id)) {
+      res.json({ message: "Riftbound already confirmed this registration." });
+      return;
+    }
+    if (booking.has(card.id)) throw new ServiceError(409, "Booking is already in progress.");
+    booking.add(card.id);
+    try {
+      await openRiftboundEvent(card.url, true);
+      batch.registered.add(card.id);
+      res.json({ message: "Riftbound confirmed registration." });
+    } finally {
+      booking.delete(card.id);
+    }
+  });
+
+  app.post("/api/approvals", async (req, res) => {
+    const { card, batch, eventId } = selectedEvent(req.body);
     if (batch.approved.has(eventId)) { res.json({ status: "approved", eventId, message: "Already approved." }); return; }
     if (approving.has(eventId)) throw new ServiceError(409, "This event is already being approved.");
     approving.add(eventId);
@@ -128,11 +168,13 @@ export function createApp(deps: Dependencies = { scrape: scrapeEvents, recommend
           message = "Approved and added to your Google Calendar.";
         }
       }
-      // Replace this log with the teammate's registration handoff later.
       deps.log("approval");
       batch.approved.add(eventId);
       res.json({ status: "approved", eventId, message });
     } finally { approving.delete(eventId); }
+  });
+  app.get("/for-you", (_req, res) => {
+    res.sendFile(fileURLToPath(new URL("../public/index.html", import.meta.url)));
   });
   app.use(express.static(fileURLToPath(new URL("../public", import.meta.url))));
   app.use("/api", (_req, res) => res.status(404).json({ error: "API route not found." }));

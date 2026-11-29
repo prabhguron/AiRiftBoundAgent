@@ -2,8 +2,8 @@ import type { Event } from "./events.js";
 
 export interface EventDetails { description: string; startsAt: string; address: string }
 const cache = new Map<string, { expires: number; details: EventDetails }>();
+const inflight = new Map<string, Promise<EventDetails | null>>();
 
-// Read the event's server-rendered data without executing scripts or using Riot login.
 export function parseEventDetails(html: string): EventDetails | null {
   let stream = "";
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
@@ -38,51 +38,86 @@ export function parseEventDetails(html: string): EventDetails | null {
   return null;
 }
 
-// Preserve published prize conditions together with the reward text.
 export function rewardDetails(description: string): string {
   return description.split(/\n\s*\n/).filter(paragraph =>
     /reward|priz|promo|booster|\bpack\b|\bpacks\b|store credit|payout|\bwin\b/i.test(paragraph),
   ).join("\n\n");
 }
 
-// Fetch every listed event's details, with four workers and a short cache.
-export async function enrichEvents(events: Event[], timeZone: string, fetcher: typeof fetch = fetch): Promise<Event[]> {
+async function fetchDetails(url: string, fetcher: typeof fetch, useCache: boolean): Promise<EventDetails | null> {
+  if (useCache) {
+    const cached = cache.get(url);
+    if (cached && cached.expires > Date.now()) return cached.details;
+    const existing = inflight.get(url);
+    if (existing) return existing;
+  }
+
+  const task = (async (): Promise<EventDetails | null> => {
+    try {
+      const response = await fetcher(url, { signal: AbortSignal.timeout(6000), redirect: "error" });
+      if (!response.ok) return null;
+      const parsed = parseEventDetails(await response.text());
+      if (!parsed) return null;
+      if (useCache) {
+        if (cache.size >= 500) cache.delete(cache.keys().next().value!);
+        cache.set(url, { details: parsed, expires: Date.now() + 15 * 60 * 1000 });
+      }
+      return parsed;
+    } catch {
+      return null;
+    } finally {
+      if (useCache) inflight.delete(url);
+    }
+  })();
+
+  if (useCache) inflight.set(url, task);
+  return task;
+}
+
+export async function enrichEvents(
+  events: Event[],
+  timeZone: string,
+  fetcher: typeof fetch = fetch,
+  concurrency = 12,
+  useCache = fetcher === fetch,
+): Promise<Event[]> {
   const result = [...events];
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone, month: "short", day: "numeric", year: "numeric", weekday: "long",
+    hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  });
   let cursor = 0;
+
   async function worker() {
     while (cursor < events.length) {
       const index = cursor++;
       const event = events[index]!;
+      let source: EventDetails | null = null;
       try {
         const url = new URL(event.url);
-        if (url.origin !== "https://playriftbound.com" || !/^\/en-US\/events\/[^/]+/.test(url.pathname)) throw new Error("Invalid event URL");
-        let details = fetcher === fetch ? cache.get(event.url) : undefined;
-        if (!details || details.expires <= Date.now()) {
-          const response = await fetcher(event.url, { signal: AbortSignal.timeout(15000), redirect: "error" });
-          if (!response.ok) throw new Error("Event details unavailable");
-          const parsed = parseEventDetails(await response.text());
-          if (!parsed) throw new Error("Event details format changed");
-          details = { details: parsed, expires: Date.now() + 5 * 60 * 1000 };
-          if (fetcher === fetch) {
-            if (cache.size >= 500) cache.delete(cache.keys().next().value!);
-            cache.set(event.url, details);
-          }
+        if (url.origin === "https://playriftbound.com" && /^\/en-US\/events\/[^/]+/.test(url.pathname)) {
+          source = await fetchDetails(event.url, fetcher, useCache);
         }
-        const source = details.details;
-        result[index] = {
-          ...event, description: source.description, rewards: rewardDetails(source.description),
-          startsAt: source.startsAt, detailsStatus: "loaded", address: source.address,
-          date: new Intl.DateTimeFormat("en-CA", {
-            timeZone, month: "short", day: "numeric", year: "numeric", weekday: "long",
-            hour: "numeric", minute: "2-digit", timeZoneName: "short",
-          }).format(new Date(source.startsAt)),
-        };
       } catch {
+        source = null;
+      }
+
+      if (source) {
+        result[index] = {
+          ...event,
+          description: source.description,
+          rewards: rewardDetails(source.description),
+          startsAt: source.startsAt,
+          detailsStatus: "loaded",
+          address: source.address,
+          date: formatter.format(new Date(source.startsAt)),
+        };
+      } else {
         result[index] = { ...event, description: "", rewards: "", detailsStatus: "unavailable" };
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, events.length) }, worker));
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, events.length) }, worker));
   return result;
 }
-
