@@ -14,9 +14,10 @@ export type LiveConnector = (parameters: LiveConnectParameters) => Promise<LiveS
 export function resolveCards(output: unknown, events: Event[]): Card[] {
   const parsed = selectionSchema.safeParse(output);
   if (!parsed.success) throw new ServiceError(502, "The model returned an invalid recommendation. Please try again.");
+  const byId = new Map(events.map(e => [e.id, e]));
   const seen = new Set<string>();
   return parsed.data.recommendations.map(choice => {
-    const event = events.find(e => e.id === choice.eventId);
+    const event = byId.get(choice.eventId);
     if (!event || seen.has(choice.eventId)) throw new ServiceError(502, "The model returned an unknown or duplicate event.");
     seen.add(choice.eventId);
     return { ...event, reason: choice.reason };
@@ -43,6 +44,23 @@ export async function recommend(
   if (!key) throw new ServiceError(503, "Set GEMINI_API_KEY in .env to generate recommendations.");
   const connect = connector ?? ((parameters: LiveConnectParameters) =>
     new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: "v1beta" } }).live.connect(parameters));
+
+  const timeZone = search.timeZone || "America/Vancouver";
+  const compactEvents = events.map(e => ({
+    id: e.id,
+    title: e.title,
+    date: e.date,
+    startsAt: e.startsAt,
+    type: e.type,
+    price: e.price,
+    players: e.players,
+    capacity: e.capacity,
+    store: e.store,
+    distance: e.distance,
+    location: e.location,
+    rewards: e.rewards,
+    description: e.description?.slice(0, 600),
+  }));
 
   return new Promise<Card[]>((resolve, reject) => {
     let session: LiveSession | undefined;
@@ -114,8 +132,8 @@ export async function recommend(
       if (finished) { session.close(); return; }
       session.sendClientContent({
         turns: [{ role: "user", parts: [{ text: JSON.stringify({
-          today: new Intl.DateTimeFormat("en-CA", { timeZone: search.timeZone || "America/Vancouver" }).format(new Date()),
-          timeZone: search.timeZone || "America/Vancouver", search, events,
+          today: new Intl.DateTimeFormat("en-CA", { timeZone }).format(new Date()),
+          timeZone, search, events: compactEvents,
         }) }] }],
         turnComplete: true,
       });
@@ -124,6 +142,3 @@ export async function recommend(
     }).catch(error => finish(error));
   });
 }
-
-
-

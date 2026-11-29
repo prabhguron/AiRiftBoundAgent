@@ -1,0 +1,67 @@
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { stdin, stdout } from "node:process";
+import { chromium } from "playwright";
+
+const eventsUrl = "https://playriftbound.com/en-US/events/";
+const authDirectory = join("playwright", ".auth");
+const statePath = join(authDirectory, "user.json");
+
+async function login() {
+  if (!stdin.isTTY) {
+    throw new Error("Run npm run riftbound:login in an interactive terminal.");
+  }
+
+  const context = await chromium.launchPersistentContext(
+  join("playwright", ".auth", "chrome-profile"),
+  { channel: "chrome", headless: false },
+);
+  const terminal = createInterface({ input: stdin, output: stdout });
+
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(eventsUrl, { waitUntil: "domcontentloaded" });
+
+    console.log("Sign in on the Riftbound website and complete any verification.");
+    const answer = await terminal.question(
+      "Once you're back on the events page and signed in, type save and press Enter: ",
+    );
+
+    if (answer.trim().toLowerCase() !== "save") {
+      console.log("Session setup canceled.");
+      return;
+    }
+
+    const current = new URL(page.url());
+    if (
+      current.origin !== new URL(eventsUrl).origin ||
+      !current.pathname.startsWith("/en-US/events/")
+    ) {
+      throw new Error("Return to the Riftbound events page after signing in, then try again.");
+    }
+
+    const state = await context.storageState({ indexedDB: true });
+    await mkdir(authDirectory, { recursive: true, mode: 0o700 });
+    const temporaryDirectory = await mkdtemp(join(authDirectory, "session-"));
+
+    try {
+      const temporaryPath = join(temporaryDirectory, "user.json");
+      await writeFile(temporaryPath, JSON.stringify(state), { mode: 0o600 });
+      await rename(temporaryPath, statePath);
+    } finally {
+      await rm(temporaryDirectory, { recursive: true, force: true });
+    }
+
+    console.log("Riftbound session saved locally in " + statePath);
+  } finally {
+    terminal.close();
+    await browser.close();
+  }
+}
+
+login().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : "Riftbound session setup failed.");
+  process.exitCode = 1;
+});

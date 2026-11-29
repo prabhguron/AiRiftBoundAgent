@@ -3,7 +3,7 @@
 Recommends Riftbound Nexus Night events from the existing Browserless scraper.
 The backend fetches public event descriptions before Gemini ranks events by the requested priorities.
 Cards show published reward excerpts and expandable descriptions, with unknown rewards labeled clearly.
-Approving a card logs exactly `approval` in the server terminal. Registration is a teammate's next step.
+Approving a card logs `approval` in the server terminal and adds the event to Google Calendar when connected. Event registration is a separate step.
 
 ## Run
 
@@ -33,6 +33,47 @@ the API returns a clear error so the user can retry.
 Use an eligible free-tier API project if you want free usage; quota and billing depend on your account.
 Browserless requires its own token and has separate usage limits.
 Keys remain on the backend. No Riot credentials are needed for this feature.
+
+## Google Calendar
+
+Google Calendar is optional. You can browse and approve events without connecting a Google account.
+When connected, the agent checks free/busy times and adds approved events to your primary calendar.
+When connected, search results skip events that overlap anything on your calendar, and
+approval checks again before adding the event (the calendar may have changed since the search).
+If an event is already on your calendar, approval reports that it was already added.
+
+### Local setup
+
+1. Select or create a Google Cloud project and enable the [Google Calendar API](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com) in that project.
+2. In **Google Auth Platform → Audience**, use **External** with publishing status **Testing** and add the Google account you plan to connect under **Test users**.
+3. Create an **OAuth client ID** of type **Web application** with this authorised redirect URI:
+   `http://localhost:3001/api/calendar/callback`
+4. Put the client ID and secret in `.env` as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+5. Run `npm start`, open http://localhost:3001, and click **Connect Google Calendar**. Sign in with the test account and grant both requested permissions.
+
+### Testing with friends
+
+Each friend should run their own local instance and connect their own calendar. If their instance uses your OAuth client, add the Google account they will sign in with under **Audience → Test users**. Friends who only want to browse events can skip Google Calendar setup.
+
+Each server stores one Calendar connection. Anyone using a shared instance uses the same calendar, and connecting a different account replaces that connection. Hosting one instance for multiple users requires app sign-in and separate Calendar credentials for each user.
+
+### Troubleshooting
+
+- **`SERVICE_DISABLED` or `accessNotConfigured` (403)** means the Calendar API is disabled in the project that owns the OAuth client configured by `GOOGLE_CLIENT_ID`. Select that project in Google Cloud Console, enable the Calendar API, and retry approval.
+- **Missing permissions or expired access** can be resolved by reconnecting Google Calendar and granting both requested permissions.
+- **`redirect_uri_mismatch`** means the callback URL must match the OAuth client's authorized redirect URI exactly. If you change `PORT`, update `GOOGLE_REDIRECT_URI` and the authorized redirect URI in Google Cloud.
+- For other approval failures, check the server terminal for `Google Calendar API error`, which reports the failed operation, HTTP status, and any Google error codes.
+
+### Calendar behavior
+
+- Two scopes are requested: `calendar.freebusy` (busy times only, no event titles) and `calendar.events`
+  (to add approved events). If either box is unticked on Google's screen, the connection is refused.
+- Listings don't publish an end time, so each event is treated as a 3-hour block.
+  Change this with `CALENDAR_EVENT_HOURS`.
+- Events without a published start time are shown as "couldn't check" and can't be approved while
+  the calendar is connected, because a clash can't be ruled out.
+- The search checks up to 60 days from the start of its calendar lookup window. Approval checks the event's time again.
+- Tokens are saved to `.google-calendar-token.json` (gitignored). **Disconnect** removes the saved tokens and requests revocation from Google. Keep the token file and `.env` private.
 
 ## API
 
@@ -74,6 +115,11 @@ The request ID is an unguessable lookup token, not a user login: keep it private
 Replace the marked log in `backend/app.ts` with the registration handoff when ready.
 Before adding real registration or deploying publicly, connect authentication and persistent
 user-owned approval records. This demo binds to localhost and has no user accounts.
+
+`GET /api/calendar` returns `{ configured, connected }`. `GET /api/calendar/connect` redirects to
+Google's sign-in, which returns to `/api/calendar/callback`. `POST /api/calendar/disconnect` removes access.
+When connected, cards include `calendarStatus` (`free` or `unknown`); clashing events are left out.
+Approval returns 409 if the event clashes or has no start time.
 
 Errors return `{ error }`: 400 invalid input, 404 missing/expired recommendation,
 429 quota/concurrency limit, 502 upstream failure, 503 missing configuration, 504 timeout.

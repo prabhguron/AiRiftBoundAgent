@@ -6,6 +6,7 @@ export class ServiceError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 export const searchSchema = z.object({
+  forYou: z.boolean().optional(),
   preferences: z.string().trim().min(1).max(2000),
   location: z.string().trim().min(1).max(200),
   latitude: z.number().min(-90).max(90),
@@ -19,6 +20,7 @@ export interface Event {
   store: string; distance: string; location: string; url: string;
   description?: string; rewards?: string; startsAt?: string; address?: string;
   detailsStatus?: "loaded" | "unavailable"; availability?: "open" | "full" | "waitlist";
+  calendarStatus?: "free" | "conflict" | "unknown";
 }
 const scrapedSchema = z.object({ data: z.array(z.object({
   results: z.array(z.object({
@@ -27,7 +29,26 @@ const scrapedSchema = z.object({ data: z.array(z.object({
   })),
 })) });
 
-// Convert the existing scraper's event text into cards, keeping missing prices unknown.
+const scrapeCache = new Map<string, { expires: number; events: Event[] }>();
+
+// Strip clearly ineligible events before spending network calls enriching them.
+function preFilter(search: Search, events: Event[]): Event[] {
+  const budget = search.preferences.match(/\b(under|less than|below|at most|up to)\s*\$\s*(\d+(?:\.\d+)?)/i);
+  return events.filter(event => {
+    if (
+      event.availability === "full" ||
+      event.availability === "waitlist" ||
+      (event.capacity !== null && event.players !== null && event.players >= event.capacity)
+    ) return false;
+    if (budget) {
+      if (event.price === null) return false;
+      const inclusive = /at most|up to/i.test(budget[1]!);
+      if (inclusive ? event.price > Number(budget[2]) : event.price >= Number(budget[2])) return false;
+    }
+    return true;
+  });
+}
+
 export function parseEvents(input: unknown): Event[] {
   const parsed = scrapedSchema.safeParse(input);
   if (!parsed.success || !parsed.data.data[0]) throw new ServiceError(502, "Unexpected scraper response.");
@@ -59,19 +80,43 @@ export function parseEvents(input: unknown): Event[] {
   return [...events.values()].slice(0, 100);
 }
 
-// Fetch events near the user's selected coordinates using the existing Browserless service.
 export async function scrapeEvents(search: Search, fetcher: typeof fetch = fetch): Promise<Event[]> {
   if (!process.env.BROWSERLESS_TOKEN) throw new ServiceError(503, "Set BROWSERLESS_TOKEN in .env to fetch events.");
-  const url = new URL("https://playriftbound.com/en-US/events");
-  url.search = new URLSearchParams({
-    q: search.location, lat: String(search.latitude), lng: String(search.longitude), types: "NEXUS_NIGHT",
-  }).toString();
-  const response = await fetcher(
-    "https://production-sfo.browserless.io/scrape?token=" + encodeURIComponent(process.env.BROWSERLESS_TOKEN),
-    { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(45000),
-      body: JSON.stringify({ url: url.href, elements: [{ selector: 'a[href^="/en-US/events/"]:not([href="/en-US/events/"])' }] }) });
-  if (!response.ok) throw new ServiceError(response.status === 429 ? 429 : 502, "Event scraper unavailable. Check your Browserless token or try later.");
-  return enrichEvents(parseEvents(await response.json()), search.timeZone || "America/Vancouver", fetcher);
+
+  const useCache = fetcher === fetch;
+  const cacheKey = `${search.latitude.toFixed(2)},${search.longitude.toFixed(2)}`;
+  const cached = useCache ? scrapeCache.get(cacheKey) : undefined;
+
+  let rawEvents: Event[];
+  if (cached && cached.expires > Date.now()) {
+    rawEvents = cached.events;
+  } else {
+    const url = new URL("https://playriftbound.com/en-US/events");
+    url.search = new URLSearchParams({
+      q: search.location, lat: String(search.latitude), lng: String(search.longitude), types: "NEXUS_NIGHT",
+    }).toString();
+    const response = await fetcher(
+      "https://production-sfo.browserless.io/scrape?token=" + encodeURIComponent(process.env.BROWSERLESS_TOKEN),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(45000),
+        body: JSON.stringify({ url: url.href, elements: [{ selector: 'a[href^="/en-US/events/"]:not([href="/en-US/events/"])' }] }),
+      },
+    );
+    if (!response.ok) throw new ServiceError(response.status === 429 ? 429 : 502, "Event scraper unavailable. Check your Browserless token or try later.");
+    rawEvents = parseEvents(await response.json());
+    if (useCache) {
+      if (scrapeCache.size >= 100) scrapeCache.delete(scrapeCache.keys().next().value!);
+      scrapeCache.set(cacheKey, { expires: Date.now() + 5 * 60 * 1000, events: rawEvents });
+    }
+  }
+
+  const candidates = preFilter(search, rawEvents);
+  const timeZone = search.timeZone || "America/Vancouver";
+  if (!search.forYou) return enrichEvents(candidates, timeZone, fetcher, 12, useCache);
+
+  const deadline = AbortSignal.timeout(4500);
+  return enrichEvents(candidates, timeZone, (url, options) =>
+    fetcher(url, { ...options, signal: deadline }), 12, useCache);
 }
-
-
