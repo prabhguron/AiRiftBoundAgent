@@ -1,11 +1,14 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { ServiceError } from "./events.js";
 
 export const riftboundSessionPath = fileURLToPath(
   new URL("../playwright/.auth/user.json", import.meta.url),
 );
+
+const AUTH_HYDRATION_MS = 1_500;
+const LOGIN_WAIT_TIMEOUT_MS = 120_000;
 
 let sharedBrowser: Browser | null = null;
 
@@ -16,6 +19,56 @@ async function getBrowser(): Promise<Browser> {
   });
   sharedBrowser.once("disconnected", () => { sharedBrowser = null; });
   return sharedBrowser;
+}
+
+function isOnEventPage(currentUrl: string, expected: URL): boolean {
+  try {
+    const current = new URL(currentUrl);
+    return (
+      current.origin === expected.origin &&
+      current.pathname.replace(/\/$/, "") === expected.pathname.replace(/\/$/, "")
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function waitForLogin(
+  page: Page,
+  context: BrowserContext,
+  expected: URL,
+): Promise<void> {
+  // Let Next.js hydrate the session state before checking login status.
+  await page.waitForTimeout(AUTH_HYDRATION_MS);
+
+  const signInControl = page
+    .getByRole("button", { name: /^(sign in|log in)$/i })
+    .or(page.getByRole("link", { name: /^(sign in|log in)$/i }))
+    .filter({ visible: true })
+    .first();
+
+  const needsLogin =
+    !isOnEventPage(page.url(), expected) || (await signInControl.isVisible());
+
+  if (!needsLogin) return;
+
+  try {
+    // Wait up to 2 minutes for the user to finish signing in and land back on the event page.
+    await page.waitForURL(
+      url => isOnEventPage(url.href, expected),
+      { timeout: LOGIN_WAIT_TIMEOUT_MS },
+    );
+    await signInControl.waitFor({ state: "hidden", timeout: LOGIN_WAIT_TIMEOUT_MS });
+  } catch {
+    throw new ServiceError(
+      408,
+      "Timed out waiting for you to sign in to Riftbound. Sign in and try Approve again.",
+    );
+  }
+
+  // Save the fresh session so future bookings don't require signing in again.
+  await context.storageState({ path: riftboundSessionPath }).catch(() => {});
+  await page.waitForTimeout(AUTH_HYDRATION_MS);
 }
 
 export async function openRiftboundEvent(
@@ -34,6 +87,7 @@ export async function openRiftboundEvent(
 
   const browser = await getBrowser();
   const context = await browser.newContext({ storageState });
+  const expected = new URL(eventUrl);
   let bookingPageOpened = false;
 
   try {
@@ -42,14 +96,8 @@ export async function openRiftboundEvent(
       waitUntil: "domcontentloaded",
       timeout: 20_000,
     });
-    const current = new URL(page.url());
-    const expected = new URL(eventUrl);
 
-    if (
-      !response?.ok() ||
-      current.origin !== expected.origin ||
-      current.pathname.replace(/\/$/, "") !== expected.pathname.replace(/\/$/, "")
-    ) {
+    if (!response?.ok() && isOnEventPage(page.url(), expected)) {
       throw new ServiceError(502, "Riftbound did not open the selected event.");
     }
 
@@ -57,8 +105,11 @@ export async function openRiftboundEvent(
 
     if (book) {
       bookingPageOpened = true;
+      await waitForLogin(page, context, expected);
       await confirmRegistration(page);
       await context.close().catch(() => {});
+    } else if (!isOnEventPage(page.url(), expected)) {
+      throw new ServiceError(502, "Riftbound did not open the selected event.");
     }
   } catch (error) {
     if (!bookingPageOpened) await context.close().catch(() => {});
